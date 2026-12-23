@@ -258,7 +258,7 @@ def audit_market(tr):
     dev = c.market_index - c.date.map(mi)
     ok = dev.notna()
     step = mi.rolling(7).mean()
-    step = (step.shift(-7) - step).dropna()
+    step = (step.shift(-6) - step.shift(1)).dropna()  # 7 days from each date against the 7 before
     return dict(r2_daily_level=r2, elasticity_per_1_market_index=b[0], trend_log_per_month=b[1],
                 quarter_end_ramp_days=RAMP, quarter_end_ramp_log=b[2], quarter_end_ramp_log_by_quarter=per_quarter,
                 residual_sd_daily_level=left.std(),

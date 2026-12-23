@@ -63,7 +63,7 @@ src/predict.py               final fit and both prediction files
 src/audit.py                 data checks and figures
 src/scan_params.py           ramp-length and spatial-scale scan
 tests/test_pipeline.py       quote_signal, cleaning, unseen cities and lanes, jump dates, fold order,
-                             forward accuracy, and predictions matched to the model by load_id
+                             forward accuracy, metrics, and both prediction files matched to the model
 reports/                     report, metrics, data audit and figures
 score.py                     provided scorer, unchanged
 scorer_results/              December chart from score.py
@@ -83,7 +83,7 @@ validation_predictions.csv   final predictions
 ## Limits
 
 - No labelled period is left that I have not already looked at.
-- The November–December level could still be off by about 1%. In testing, the bias in a single month ranged from −0.50% to +0.30% on clean rows, but the model's terms were chosen after seeing those months.
+- If the January–October patterns continue, the November–December level could still be off by about 1%. If they do not, it could be worse: my first model missed September–October by 2.7%. In testing, the bias in a single month ranged from −0.50% to +0.30% on clean rows, but the model's terms were chosen after seeing those months.
 - The jump effect rests on three jumps, and dating a jump uses up to six later days of `market_index`.
 - Ten months of data cannot show yearly seasonality.
 - The quarter-end rise is learned from three quarter ends. Applying it to December is an extrapolation.

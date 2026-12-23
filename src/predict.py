@@ -25,6 +25,14 @@ def predict_rate(model: RateModel, loads: pd.DataFrame, market=None) -> np.ndarr
     return (np.exp(model.predict(prepare(loads, market))) * loads["distance"]).round(2)
 
 
+def chart_rates(model: RateModel, chart: pd.DataFrame, cities: pd.DataFrame, market) -> pd.Series:
+    """Rates for the December chart rows, which lack coordinates and market_index."""
+    loads = chart.astype({"distance": float, "weight": float})
+    for end in ("pickup", "delivery"):
+        loads[[f"{end}_lat", f"{end}_lon"]] = cities.loc[loads[end]].to_numpy()
+    return predict_rate(model, loads, market)
+
+
 def main() -> None:
     train = pd.read_csv(ROOT / "data/train_test.csv")
     validation = pd.read_csv(ROOT / "data/validation.csv")
@@ -37,14 +45,10 @@ def main() -> None:
     template["predicted_rate"] = template["load_id"].map(rates)
     template.to_csv(ROOT / "validation_predictions.csv", index=False, float_format="%.2f")
 
-    # The chart rows lack coordinates and market_index: look both up from the inputs.
     chart_path = ROOT / "data/december_chart_inputs.csv"
     chart = pd.read_csv(chart_path, dtype=str)  # keep the original text of other columns
-    loads = chart.astype({"distance": float, "weight": float})
     cities = city_coordinates(train, validation)
-    for end in ("pickup", "delivery"):
-        loads[[f"{end}_lat", f"{end}_lon"]] = cities.loc[loads[end]].to_numpy()
-    chart["predicted_rate"] = predict_rate(model, loads, market).map("{:.2f}".format)
+    chart["predicted_rate"] = chart_rates(model, chart, cities, market).map("{:.2f}".format)
     chart.to_csv(chart_path, index=False)
 
 

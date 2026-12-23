@@ -27,7 +27,7 @@ from features import CORRUPT_LOG_RATIO, EQUIPMENT, RateModel, log_rpm, prepare
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED = 42
-JOBS = 6  # x2 threads each
+JOBS = min(6, (os.cpu_count() or 2) // 2 or 1)  # x2 threads each
 # (last training month, test months): train on everything up to it, test the next two.
 DEV_FOLDS = [(3, (4, 5)), (4, (5, 6)), (5, (6, 7)), (6, (7, 8))]
 HOLDOUT_FOLD = (8, (9, 10))
@@ -102,6 +102,8 @@ MODELS = {
     "final_but_annual": lambda: RateModel("annual"),
     "final_but_flat": lambda: RateModel("frozen"),
     "catboost_day_ramp_jump": lambda: Boosted(STATIC + ["day", "ramp", "jump"], "catboost"),
+    "flat_lanes": lambda: RateModel("frozen", jumps=False),
+    "annual_lanes": lambda: RateModel("annual", jumps=False),
     "linear_frozen_ramp": lambda: RateModel("frozen", jumps=False, lanes=False),
     "linear_annual_no_ramp": lambda: RateModel("annual", ramp=False, jumps=False, lanes=False),
     "linear_annual_ramp": lambda: RateModel("annual", jumps=False, lanes=False),
@@ -159,6 +161,11 @@ def score(name, data, X, y, train, test) -> dict:
     return result
 
 
+def split(month: pd.Series, last: int, test_months: tuple) -> tuple[pd.Series, pd.Series]:
+    """Train on every month up to `last`; test on `test_months`."""
+    return month <= last, month.isin(test_months)
+
+
 def average(results: list[dict]) -> dict:
     mean = {part: {k: float(np.mean([r[part][k] for r in results]))
                    for k in results[0][part]} for part in ("clean", "raw")}
@@ -172,9 +179,6 @@ def main() -> None:
     X["quote_signal"] = data["quote_signal"]  # only the two ablation models use this
     month = data["date"].dt.month
     dev = month <= HOLDOUT_FOLD[0]
-
-    def split(last, test_months):
-        return month <= last, month.isin(test_months)
 
     # Unseen-city test: hide 8 random cities from Jan-Jun, score Jul-Aug loads touching them.
     cities = np.array(sorted(set(data["pickup"]) | set(data["delivery"])))
@@ -191,7 +195,7 @@ def main() -> None:
         test = pd.Series(np.isin(np.arange(len(data)), dev_index[part]))
         random_folds.append((dev & ~test, test))
 
-    forward = {f: split(*f) for f in ALL_FOLDS}  # shared objects, so each is scored once
+    forward = {f: split(month, *f) for f in ALL_FOLDS}  # shared objects, so each is scored once
     schemes = {
         "forward_dev": (list(MODELS), [forward[f] for f in DEV_FOLDS]),
         "random_kfold": (list(MODELS), random_folds),

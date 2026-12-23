@@ -407,9 +407,9 @@
   "residual_sd_daily_level": 0.00397,
   "load_level_market_index_slope": 0.12136,
   "largest_weekly_market_index_moves": {
-   "2025-04-15": 0.12218,
-   "2025-07-24": -0.18615,
-   "2025-10-02": 0.11328
+   "2025-04-16": 0.12218,
+   "2025-07-25": -0.18615,
+   "2025-10-03": 0.11328
   },
   "mix_adjusted_level_by_month": {
    "1": -0.05286,

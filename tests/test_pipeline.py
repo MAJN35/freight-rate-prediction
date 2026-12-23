@@ -10,7 +10,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from features import (CORRUPT_LOG_RATIO, RateModel, daily_market, jump_level, log_rpm,  # noqa: E402
                       prepare, quarter_end_ramp)  # noqa: E402
-from predict import predict_rate  # noqa: E402
+from predict import chart_rates, city_coordinates, predict_rate  # noqa: E402
+from train import ALL_FOLDS, DEV_FOLDS, HOLDOUT_FOLD, metrics, split  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -102,18 +103,31 @@ def test_jumps_carry_into_validation_and_lanes_default_to_zero(labelled, validat
     assert unseen.any() and (model.predict(X)[unseen] == base[unseen]).all()
 
 
-def test_submitted_file_matches_the_model_by_load_id(labelled, validation, market):
+def test_submitted_files_match_the_model(labelled, validation, market):
     model = RateModel().fit(prepare(labelled, market), log_rpm(labelled))
     expected = pd.Series(predict_rate(model, validation, market).to_numpy(), index=validation["load_id"])
     output = pd.read_csv(ROOT / "validation_predictions.csv").set_index("load_id")["predicted_rate"]
     assert (output - expected[output.index]).abs().max() < 0.02
+    december = pd.read_csv(ROOT / "data/december_chart_inputs.csv")
+    rates = chart_rates(model, december, city_coordinates(labelled, validation), market)
+    assert (december["predicted_rate"] - rates).abs().max() < 0.02
 
 
 def test_folds_look_forward_and_the_forecast_is_accurate(labelled, market):
-    from train import ALL_FOLDS
-    assert all(last < min(months) for last, months in ALL_FOLDS)
     month = pd.to_datetime(labelled["date"]).dt.month
+    for fold in ALL_FOLDS:
+        train_rows, test_rows = split(month, *fold)
+        assert month[train_rows].max() < month[test_rows].min()
+    assert max(m for _, months in DEV_FOLDS for m in months) < min(HOLDOUT_FOLD[1])
     X, y = prepare(labelled, market), log_rpm(labelled)
     error = y[month > 8] - RateModel().fit(X[month <= 8], y[month <= 8]).predict(X[month > 8])
     error = error[error.abs() < CORRUPT_LOG_RATIO]
     assert error.abs().mean() < 0.015 and abs(error.mean()) < 0.01
+
+
+def test_metrics_on_a_hand_worked_example():
+    result = metrics(np.array([100.0, 200.0]), np.array([110.0, 180.0]))
+    assert result["mae"] == pytest.approx(15)
+    assert result["rmse"] == pytest.approx(250**0.5)
+    assert result["mape_pct"] == pytest.approx(10)
+    assert result["bias_pct"] == pytest.approx(100 * -10 / 300)

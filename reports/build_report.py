@@ -209,7 +209,6 @@ def build():
     level = lambda m, scheme="forward_dev": METRICS[scheme][m]["mean"]["clean_mae_day_level_removed"]  # noqa: E731
     missing = {k: structure[k]["missing_market_index"] for k in ("train", "validation")}
     by_month = METRICS["final_holdout"][FIRST]["folds"][0]["clean_bias_pct_by_month"]
-    ramps = market["quarter_end_ramp_log_by_quarter"]
     r2 = market["r2_daily_level"]
 
     doc.add_paragraph("Freight rate prediction: report", style="Title")
@@ -269,6 +268,10 @@ def build():
          f"{len(geo['new_cities'])} cities appear only in validation, on {geo['loads_any_new']:,} "
          f"loads ({100 * geo['loads_any_new'] / structure['validation']['rows']:.1f}%).",
          "Location enters as a smooth surface over coordinates, not as city names."],
+        ["City coordinates",
+         "One location per city, but some are hundreds of miles from the real place. The file’s "
+         "distances agree with its coordinates.",
+         "Used as given, for relative position only."],
         ["Quarter-end rise",
          f"Rates climb about {100 * market['quarter_end_ramp_log']:.0f}% over the last "
          f"{market['quarter_end_ramp_days']} days of a quarter, then drop back. market_index plus "
@@ -284,7 +287,7 @@ def build():
          f"market_index jumps on {jumps}. Rates move further at a jump than the usual index slope "
          f"predicts.",
          "One extra term: the running total of jump sizes. A jump is a change of more than 0.1 in the "
-         "7-day mean of market_index."],
+         "7-day mean of market_index; any threshold from 0.03 to 0.11 finds the same three."],
     ], [1.25, 3.75, 2.0])
     p = para(
         f"quote_signal is the trap in this dataset. Adding it to a boosted-tree model cuts random-split "
@@ -311,7 +314,7 @@ def build():
     figure("reports/figures/fig_quote_signal.png",
            "Figure 1. quote_signal against posted rate per mile, by month (ρ is rank correlation).",
            "Ten monthly scatter plots: quote_signal copies the rate in five months, mirrors it in "
-           "four and is noise in August.", 6.0)
+           "four and is noise in August.", 5.3)
     folds = [("Jan–Mar", "Apr–May"), ("Jan–Apr", "May–Jun"), ("Jan–May", "Jun–Jul"), ("Jan–Jun", "Jul–Aug")]
     bad = 100 * (1 - get("forward_dev", FINAL, "n") / get("forward_dev", FINAL, "n", "raw"))
     rows = [["Fold", "Train", "Test", "First: annual cycle", "Second: trend", "Final: trend, jumps, lanes"]]
@@ -351,9 +354,10 @@ def build():
         f"({usd(get('forward_dev', SECOND))}). The annual cycle then under-predicted September by "
         f"{abs(by_month['9']):.1f}% and October by {abs(by_month['10']):.1f}%, so I switched to the trend. "
         f"With lanes and jumps added, the trend also leads on the development folds: "
-        f"{usd(get('forward_dev', FINAL))}, against {usd(get('forward_dev', 'final_but_annual'))} with an "
-        f"annual cycle and {usd(get('forward_dev', 'final_but_flat'))} with a flat level. That comparison "
-        f"is post-hoc too.")
+        f"{usd(get('forward_dev', FINAL))}, against {usd(get('forward_dev', 'flat_lanes'))} for the best "
+        f"flat-level version and {usd(get('forward_dev', 'annual_lanes'))} for the best annual version (both "
+        f"with lanes but no jump term). Without the jump term the flat level leads. That comparison is "
+        f"post-hoc too, and most of the jump term’s gain comes from the fold containing the July jump.")
     names = [
         ("median_baseline", "Median by equipment and distance"),
         ("linear_no_calendar", "Linear, no calendar terms"),
@@ -379,7 +383,7 @@ def build():
     p = para(
         f"**Ramp length.** I set it on the development folds. MAE is {usd(scan[14])} at 14 days, "
         f"{usd(scan[21])} at 21, {usd(scan[28])} at 28, {usd(scan[35])} at 35 and {usd(scan[42])} at "
-        f"42, so the exact length matters little near four weeks.")
+        f"42, so 28 days is the best of these.")
     p.paragraph_format.space_before = Pt(8)
     para(
         f"**Why not boosting.** CatBoost was close on a random split "
@@ -397,7 +401,7 @@ def build():
            "Line chart of the daily predicted rate for a fixed Lexington to Fort Wayne load in "
            "December 2025, with a weekly wave and a rising level.")
     para(
-        f"Only the date changes, so everything in this line comes from three terms; the jump term is constant in December. The prediction goes "
+        f"Only the date changes, so the line moves through three terms: market_index, the quarter-end rise and the trend. The prediction goes "
         f"from {usd(dec['first'])} on December 1 to {usd(dec['last'])} on December 31 "
         f"({pct(dec['rise'])}). The vertical axis does not start at zero, so the moves look larger than "
         f"they are.", keep=True)
@@ -416,23 +420,24 @@ def build():
            "Figure 3. Daily rate per mile and market_index. The quarter-end rises are in the rates but "
            "not in the index.",
            "Two line charts by day: rate per mile peaks at the end of March, June and September; "
-           "market_index steps up in April, down in July and up in October.", 5.3)
+           "market_index steps up in April, down in July and up in October.", 4.6)
 
     heading("5. Limitations")
     for text in [
         "**No untouched score for the final model.** I chose its terms after seeing all ten months, "
         "and my first data exploration had already covered them, including the quarter-end pattern. "
         "The development scores are therefore somewhat optimistic too.",
-        f"**The Nov–Dec level could still be off by about 1%.** Tested one or two months ahead, the "
+        f"**If the January–October patterns continue, the Nov–Dec level could still be off by about 1%.** "
+        f"If they do not, it could be worse: my first model missed Sep–Oct by "
+        f"{abs(get('final_holdout', FIRST, 'bias_pct')):.1f}%. Tested one or two months ahead, the "
         f"final model’s clean bias in a single month ranged from {pct(min(monthly), 2)} to "
         f"{pct(max(monthly), 2)}, but its terms were chosen after seeing those months.",
         "**The jump effect rests on three jumps,** and dating a jump uses up to six later days of "
         "market_index. In live use, a new jump would be recognised up to a week late.",
         "**Yearly seasonality cannot be identified** from ten months of one year. If rates normally "
         "move in November and December beyond what market_index shows, the model will miss it.",
-        f"**The quarter-end rise rests on three examples** (March {100 * ramps['ramp_Mar']:.1f}%, June "
-        f"{100 * ramps['ramp_Jun']:.1f}%, September {100 * ramps['ramp_Sep']:.1f}%). December is an "
-        f"extrapolation.",
+        "**The quarter-end rise rests on three examples** (March, June and September). December is an "
+        "extrapolation.",
         "**Holidays are not modelled.** Thanksgiving, Christmas and New Year’s Eve fall in the "
         "prediction period, and the training data has no November or December to learn them from.",
         "**The day’s market_index is assumed known at prediction time,** for the validation loads and "
