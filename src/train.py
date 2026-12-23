@@ -1,9 +1,11 @@
 """Model comparison with forward-chaining validation; writes reports/metrics.json.
 
-Selection history (also stored in metrics.json): on the development folds
-`linear_annual_ramp` was chosen and then scored once on the Sep-Oct holdout, where it
-under-predicted badly. The final model, `linear_trend_ramp`, was adopted after seeing
-that result, so its own Sep-Oct score is not an untouched estimate.
+Selection history (also stored in metrics.json):
+1. `linear_annual_ramp` was fixed before scoring the Sep-Oct holdout, because January to
+   August looked like a yearly cycle. It then under-predicted Sep-Oct badly.
+2. `linear_trend_ramp` was adopted after seeing that result.
+3. Lane effects and the market-jump term were added after a review of all ten months.
+So no score for the final model is an untouched estimate.
 """
 from __future__ import annotations
 
@@ -25,13 +27,13 @@ from features import CORRUPT_LOG_RATIO, EQUIPMENT, RateModel, log_rpm, prepare
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED = 42
-JOBS = 4  # x2 threads each
+JOBS = 6  # x2 threads each
 # (last training month, test months): train on everything up to it, test the next two.
 DEV_FOLDS = [(3, (4, 5)), (4, (5, 6)), (5, (6, 7)), (6, (7, 8))]
 HOLDOUT_FOLD = (8, (9, 10))
 ALL_FOLDS = [*DEV_FOLDS, (7, (8, 9)), HOLDOUT_FOLD]  # used after the holdout was spent
-FIRST_CHOICE = "linear_annual_ramp"  # picked on DEV_FOLDS, rejected by HOLDOUT_FOLD
-CHOSEN = "linear_trend_ramp"
+FIRST_CHOICE = "linear_annual_ramp"  # fixed before scoring HOLDOUT_FOLD, rejected by it
+CHOSEN = "final_trend_jumps_lanes"
 
 STATIC = ["log_dist", "weight", "market", "pickup_lat", "pickup_lon",
           "delivery_lat", "delivery_lon", "equipment"]
@@ -90,13 +92,19 @@ class Boosted:
 
 MODELS = {
     "median_baseline": MedianBaseline,
-    "linear_basic": lambda: RateModel("none", ramp=False, spatial="none"),
-    "linear_no_calendar": lambda: RateModel("none", ramp=False),
-    "linear_ramp_only": lambda: RateModel("none"),
-    "linear_trend_ramp": RateModel,
-    "linear_frozen_ramp": lambda: RateModel("frozen"),
-    "linear_annual_no_ramp": lambda: RateModel("annual", ramp=False),
-    "linear_annual_ramp": lambda: RateModel("annual"),
+    "linear_basic": lambda: RateModel("none", ramp=False, spatial="none", jumps=False, lanes=False),
+    "linear_no_calendar": lambda: RateModel("none", ramp=False, jumps=False, lanes=False),
+    "linear_ramp_only": lambda: RateModel("none", jumps=False, lanes=False),
+    "linear_trend_ramp": lambda: RateModel(jumps=False, lanes=False),
+    "trend_lanes": lambda: RateModel(jumps=False),
+    "trend_jumps": lambda: RateModel(lanes=False),
+    "final_trend_jumps_lanes": RateModel,
+    "final_but_annual": lambda: RateModel("annual"),
+    "final_but_flat": lambda: RateModel("frozen"),
+    "catboost_day_ramp_jump": lambda: Boosted(STATIC + ["day", "ramp", "jump"], "catboost"),
+    "linear_frozen_ramp": lambda: RateModel("frozen", jumps=False, lanes=False),
+    "linear_annual_no_ramp": lambda: RateModel("annual", ramp=False, jumps=False, lanes=False),
+    "linear_annual_ramp": lambda: RateModel("annual", jumps=False, lanes=False),
     "hgb_no_calendar": lambda: Boosted(STATIC),
     "hgb_ramp": lambda: Boosted(STATIC + ["ramp"]),
     "hgb_day_ramp": lambda: Boosted(STATIC + ["day", "ramp"]),
@@ -139,6 +147,11 @@ def score(name, data, X, y, train, test) -> dict:
     actual = data.loc[test, "posted_rate"].to_numpy()
     result = {"clean": metrics(actual[clean], predicted[clean]),
               "raw": metrics(actual, predicted)}
+    # How much of the error is the daily price level: remove each day's median log error.
+    log_error = pd.Series(np.log(predicted / actual)[clean])
+    level = log_error.groupby(data.loc[test, "date"].to_numpy()[clean]).transform("median")
+    result["clean_mae_day_level_removed"] = float(
+        np.abs(predicted[clean] * np.exp(-level.to_numpy()) - actual[clean]).mean())
     month = data.loc[test, "date"].dt.month.to_numpy()
     result["clean_bias_pct_by_month"] = {
         int(m): metrics(actual[clean & (month == m)], predicted[clean & (month == m)])["bias_pct"]
@@ -147,8 +160,10 @@ def score(name, data, X, y, train, test) -> dict:
 
 
 def average(results: list[dict]) -> dict:
-    return {part: {k: float(np.mean([r[part][k] for r in results]))
+    mean = {part: {k: float(np.mean([r[part][k] for r in results]))
                    for k in results[0][part]} for part in ("clean", "raw")}
+    key = "clean_mae_day_level_removed"
+    return {**mean, key: float(np.mean([r[key] for r in results]))}
 
 
 def main() -> None:
@@ -176,44 +191,50 @@ def main() -> None:
         test = pd.Series(np.isin(np.arange(len(data)), dev_index[part]))
         random_folds.append((dev & ~test, test))
 
+    forward = {f: split(*f) for f in ALL_FOLDS}  # shared objects, so each is scored once
     schemes = {
-        "forward_dev": (list(MODELS), [split(*f) for f in DEV_FOLDS]),
+        "forward_dev": (list(MODELS), [forward[f] for f in DEV_FOLDS]),
         "random_kfold": (list(MODELS), random_folds),
-        "hidden_cities": (["linear_trend_ramp", "linear_basic", "hgb_ramp", "catboost_ramp",
-                           "hybrid_linear_hgb"], hidden),
-        "hidden_cities_known_loads": (["linear_trend_ramp", "hgb_ramp"], known),
-        "final_holdout": (list(MODELS), [split(*HOLDOUT_FOLD)]),
-        "forward_all": (list(MODELS), [split(*f) for f in ALL_FOLDS]),
+        "hidden_cities": ([CHOSEN, "linear_trend_ramp", "linear_basic", "hgb_ramp",
+                           "catboost_ramp", "hybrid_linear_hgb"], hidden),
+        "hidden_cities_known_loads": ([CHOSEN, "linear_trend_ramp", "hgb_ramp"], known),
+        "final_holdout": (list(MODELS), [forward[HOLDOUT_FOLD]]),
+        "forward_all": (list(MODELS), list(forward.values())),
     }
 
-    jobs = [(scheme, name, train, test) for scheme, (names, folds) in schemes.items()
-            for name in names for train, test in folds]
-    scored = Parallel(JOBS)(delayed(score)(n, data, X, y, a, b) for _, n, a, b in jobs)
+    jobs = {(name, id(fold)): (name, fold) for names, folds in schemes.values()
+            for name in names for fold in folds}
+    scored = dict(zip(jobs, Parallel(JOBS)(
+        delayed(score)(name, data, X, y, *fold) for name, fold in jobs.values())))
 
     report = {
         "chosen_model": CHOSEN,
         "first_choice": FIRST_CHOICE,
         "selection_history": (
-            f"{FIRST_CHOICE} was selected on forward_dev and scored once on final_holdout, "
-            f"where it under-predicted. {CHOSEN} was adopted after that result, so its "
-            "final_holdout score is post-hoc, not an untouched estimate."),
+            f"1. {FIRST_CHOICE} was fixed before scoring final_holdout, because January to August "
+            "looked like a yearly cycle; it under-predicted there. 2. linear_trend_ramp was "
+            "adopted after that result. 3. Lane effects and the market-jump term were added "
+            f"after a review of all ten months, giving {CHOSEN}. No score for the final model "
+            "is an untouched estimate."),
         "definitions": {
             "forward_dev": "mean of 4 folds: train Jan-M, test months M+1..M+2, M=Mar..Jun",
-            "final_holdout": "train Jan-Aug, test Sep-Oct; untouched for first_choice only",
+            "final_holdout": "train Jan-Aug, test Sep-Oct; not scored before first_choice was fixed, but "
+                             "seen during data exploration",
             "forward_all": "forward_dev plus Jan-Jul -> Aug-Sep and Jan-Aug -> Sep-Oct",
             "random_kfold": "5-fold shuffled, Jan-Aug rows; optimistic, for contrast only",
             "hidden_cities": "8 random cities removed from Jan-Jun; Jul-Aug loads touching them",
             "hidden_cities_known_loads": "same fits, Jul-Aug loads not touching hidden cities",
             "clean": f"test rows with |log(actual/reference)| < {CORRUPT_LOG_RATIO}",
             "raw": "all test rows, corrupted labels included",
+            "clean_mae_day_level_removed": "clean MAE after removing each day's median log error",
         },
     }
-    for scheme, (names, _) in schemes.items():
+    for scheme, (names, splits) in schemes.items():
         report[scheme] = {}
         print(f"\n{scheme:34s}{'MAE':>8s}{'RMSE':>8s}{'MAPE%':>8s}{'R2':>8s}{'bias%':>8s}"
               f"{'rawMAE':>9s}{'rawRMSE':>9s}")
         for name in names:
-            folds = [r for r, job in zip(scored, jobs) if job[:2] == (scheme, name)]
+            folds = [scored[name, id(fold)] for fold in splits]
             entry = {"mean": average(folds), "folds": folds}
             report[scheme][name] = entry
             c, r = entry["mean"]["clean"], entry["mean"]["raw"]

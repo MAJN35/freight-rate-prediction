@@ -24,12 +24,12 @@ from docx.shared import Inches, Pt, RGBColor
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from features import EQUIPMENT, RateModel, daily_market, log_rpm, prepare  # noqa: E402
+from features import EQUIPMENT, RateModel, daily_market, jump_level, log_rpm, prepare  # noqa: E402
 from scan_params import dev_mae  # noqa: E402
 
 METRICS = json.loads((ROOT / "reports/metrics.json").read_text())
 AUDIT = json.loads((ROOT / "reports/audit.json").read_text())
-FINAL, FIRST = METRICS["chosen_model"], METRICS["first_choice"]
+FINAL, FIRST, SECOND = METRICS["chosen_model"], METRICS["first_choice"], "linear_trend_ramp"
 WIDTH = 7.0  # text width in inches
 DARK = RGBColor(0x06, 0x4A, 0x56)
 
@@ -50,11 +50,12 @@ def pct(value, digits=1):
 def december_facts() -> dict:
     train = pd.read_csv(ROOT / "data/train_test.csv")
     validation = pd.read_csv(ROOT / "data/validation.csv")
-    model = RateModel().fit(prepare(train), log_rpm(train))
+    all_market = daily_market(pd.concat([train, validation]))
+    model = RateModel().fit(prepare(train, all_market), log_rpm(train))
     chart = pd.read_csv(ROOT / "data/december_chart_inputs.csv", parse_dates=["date"])
     rate, market = chart["predicted_rate"], daily_market(validation)
     # Ramp by equipment, trend and market effect, read from the model by moving one input at a time.
-    row = prepare(train.head(1).assign(equipment="Dry Van"))
+    row = prepare(train.head(1).assign(equipment="Dry Van", distance=360), all_market)
     base = model.predict(row)[0]
     ramp = {}
     for kind in EQUIPMENT:
@@ -71,6 +72,7 @@ def december_facts() -> dict:
         "market_first": first, "market_last": last,
         "market_effect": 100 * np.expm1(level(last) - level(first)),
         "dropped": int((~model.kept_).sum()),
+        "jumps": jump_level(all_market).diff().loc[lambda d: d.abs() > 0],
     }
 
 
@@ -83,7 +85,7 @@ def setup():
     section.page_width, section.page_height = Inches(8.5), Inches(11)
     section.left_margin = section.right_margin = Inches(0.75)
     section.top_margin = section.bottom_margin = Inches(0.7)
-    doc.core_properties.author = ""
+    doc.core_properties.author = "Mohammadali Javadinasab"
     doc.core_properties.comments = ""
     doc.core_properties.title = "Freight rate prediction: report"
     for name, size, before, after in [("Normal", 10, 0, 6), ("Title", 20, 0, 6),
@@ -203,28 +205,32 @@ def build():
     labels, weight, geo = AUDIT["labels"], AUDIT["weight"], AUDIT["geography"]
     market, structure = AUDIT["market"], AUDIT["structure"]
     assert dec["dropped"] == labels["n_corrupted"]
+    jumps = ", ".join(f"{d.day} {d:%B} ({v:+.2f})".replace("-", "−") for d, v in dec["jumps"].items())
+    level = lambda m, scheme="forward_dev": METRICS[scheme][m]["mean"]["clean_mae_day_level_removed"]  # noqa: E731
     missing = {k: structure[k]["missing_market_index"] for k in ("train", "validation")}
     by_month = METRICS["final_holdout"][FIRST]["folds"][0]["clean_bias_pct_by_month"]
     ramps = market["quarter_end_ramp_log_by_quarter"]
     r2 = market["r2_daily_level"]
 
     doc.add_paragraph("Freight rate prediction: report", style="Title")
+    doc.add_paragraph("Mohammadali Javadinasab")
 
     heading("Summary")
     para(
         f"I predict log rate per mile with a ridge regression: smooth terms for distance, weight "
-        f"and location, plus market_index, a linear time trend and a rise into each quarter end. "
+        f"and location, plus market_index, a linear time trend, a rise into each quarter end, a term "
+        f"for sudden market jumps and a small correction for each lane. "
         f"Trained on past months and tested on the next two, it has a mean absolute error (MAE) of "
         f"**{usd(get('forward_dev', FINAL))}** ({get('forward_dev', FINAL, 'mape_pct'):.1f}% of the "
         f"rate) on loads with credible labels. On all loads, including the corrupted labels "
         f"described below, it is **{usd(get('forward_dev', FINAL, part='raw'))}**.")
     para(
-        f"**The Sep–Oct score is not an untouched estimate.** My first choice, the same model with an "
-        f"annual cycle instead of a trend, failed the Sep–Oct holdout: MAE "
-        f"{usd(get('final_holdout', FIRST))}, with predictions "
-        f"{abs(get('final_holdout', FIRST, 'bias_pct')):.1f}% too low. After seeing that I switched "
-        f"to the linear trend, which scores {usd(get('final_holdout', FINAL))} on the same months. "
-        f"I have no unused labelled period left to confirm it.")
+        f"**No score for the final model is untouched.** My first choice, an annual cycle, failed the "
+        f"Sep–Oct holdout: MAE {usd(get('final_holdout', FIRST))}, with predictions "
+        f"{abs(get('final_holdout', FIRST, 'bias_pct')):.1f}% too low. I switched to a linear trend, which "
+        f"scores {usd(get('final_holdout', SECOND))} on the same months. After a review I added a small "
+        f"correction for each lane and a term for sudden jumps in market_index, which brings Sep–Oct to "
+        f"{usd(get('final_holdout', FINAL))}. I had seen all ten months by then.")
 
     heading("1. What I found in the data")
     para(
@@ -269,6 +275,16 @@ def build():
          f"trend explains {100 * r2['market_index_plus_trend']:.0f}% of daily movement; adding the "
          f"rise explains {100 * r2['market_index_plus_trend_plus_quarter_end_ramp']:.0f}%.",
          "Ramp feature from 0 to 1, with its own size for each equipment type."],
+        ["Lane effects",
+         f"Some pickup–delivery pairs are consistently dearer or cheaper than the model expects. "
+         f"Correcting for this cuts development MAE from {usd(get('forward_dev', SECOND))} to "
+         f"{usd(get('forward_dev', 'trend_lanes'))}.",
+         "Average training error per lane, shrunk towards zero. Unseen lanes get no correction."],
+        ["Market jumps",
+         f"market_index jumps on {jumps}. Rates move further at a jump than the usual index slope "
+         f"predicts.",
+         "One extra term: the running total of jump sizes. A jump is a change of more than 0.1 in the "
+         "7-day mean of market_index."],
     ], [1.25, 3.75, 2.0])
     p = para(
         f"quote_signal is the trap in this dataset. Adding it to a boosted-tree model cuts random-split "
@@ -298,16 +314,16 @@ def build():
            "four and is noise in August.", 6.0)
     folds = [("Jan–Mar", "Apr–May"), ("Jan–Apr", "May–Jun"), ("Jan–May", "Jun–Jul"), ("Jan–Jun", "Jul–Aug")]
     bad = 100 * (1 - get("forward_dev", FINAL, "n") / get("forward_dev", FINAL, "n", "raw"))
-    rows = [["Fold", "Train", "Test", "First choice: annual cycle", "Final: linear trend"]]
+    rows = [["Fold", "Train", "Test", "First: annual cycle", "Second: trend", "Final: trend, jumps, lanes"]]
     for i, (a, b) in enumerate(folds):
         rows.append([f"Development {i + 1}", a, b] + [
-            usd(METRICS["forward_dev"][m]["folds"][i]["clean"]["mae"]) for m in (FIRST, FINAL)])
-    rows.append(["Development mean", "–", "–"] + [usd(get("forward_dev", m)) for m in (FIRST, FINAL)])
-    rows.append(["Holdout", "Jan–Aug", "Sep–Oct", usd(get("final_holdout", FIRST)),
-                 usd(get("final_holdout", FINAL)) + " (post-hoc)"])
-    para("Table 2. MAE on clean rows, by fold. Both models include the quarter-end rise.",
+            usd(METRICS["forward_dev"][m]["folds"][i]["clean"]["mae"]) for m in (FIRST, SECOND, FINAL)])
+    rows.append(["Development mean", "–", "–"] + [usd(get("forward_dev", m)) for m in (FIRST, SECOND, FINAL)])
+    rows.append(["Holdout", "Jan–Aug", "Sep–Oct", usd(get("final_holdout", FIRST))]
+                + [usd(get("final_holdout", m)) + " (post-hoc)" for m in (SECOND, FINAL)])
+    para("Table 2. MAE on clean rows, by fold. All three models include the quarter-end rise.",
          "Caption", keep=True)
-    table(rows, [1.5, 0.9, 0.9, 1.85, 1.85], numeric_from=3)
+    table(rows, [1.4, 0.8, 0.8, 1.2, 1.35, 1.45], numeric_from=3)
     p = para(
         f"**Clean and raw scores.** A test row is “clean” when its posted rate is within a factor of "
         f"about 1.5 (0.4 in log terms) of a reference model fitted only on that fold’s training rows. "
@@ -320,26 +336,33 @@ def build():
     para(
         f"**Unseen cities.** I also hid eight random cities from training, eight times over, and scored "
         f"July–August loads touching them. Clean MAE was {usd(get('hidden_cities', FINAL))}, against "
-        f"{usd(get('hidden_cities_known_loads', FINAL))} for the other loads in the same months.")
+        f"{usd(get('hidden_cities_known_loads', FINAL))} for the other loads in the same months. "
+        f"Lane corrections do not help unseen cities; the smooth location surface does that work.")
 
     heading("3. Model choice")
     para(
         "Rate effects multiply, so on the log scale they add, and a linear model with smooth terms fits "
         "them well. I compared it with a median lookup table and tree boosting on the same splits (Table 3).")
     para(
-        f"**Why I changed the model.** On the development folds alone, the trend "
-        f"({usd(get('forward_dev', FINAL))}) ranks behind the annual cycle "
-        f"({usd(get('forward_dev', FIRST))}) and the flat level "
-        f"({usd(get('forward_dev', 'linear_frozen_ramp'))}). **The case for the trend rests on "
-        f"Sep–Oct**, where the annual cycle under-predicted September by {abs(by_month['9']):.1f}% and "
-        f"October by {abs(by_month['10']):.1f}%. A yearly cycle fitted to less than one year has "
-        f"nothing to check it against, and the trend is the simpler assumption.")
+        f"**Why I changed the model.** I started with an annual cycle because January to August looked "
+        f"like a yearly cycle, and I fixed that choice before scoring September–October. A flat level "
+        f"scored slightly better on the development folds ({usd(get('forward_dev', 'linear_frozen_ramp'))} "
+        f"against {usd(get('forward_dev', FIRST))}), and the trend slightly worse "
+        f"({usd(get('forward_dev', SECOND))}). The annual cycle then under-predicted September by "
+        f"{abs(by_month['9']):.1f}% and October by {abs(by_month['10']):.1f}%, so I switched to the trend. "
+        f"With lanes and jumps added, the trend also leads on the development folds: "
+        f"{usd(get('forward_dev', FINAL))}, against {usd(get('forward_dev', 'final_but_annual'))} with an "
+        f"annual cycle and {usd(get('forward_dev', 'final_but_flat'))} with a flat level. That comparison "
+        f"is post-hoc too.")
     names = [
         ("median_baseline", "Median by equipment and distance"),
         ("linear_no_calendar", "Linear, no calendar terms"),
         (FIRST, "Linear, annual cycle + ramp (first choice)"),
         ("linear_frozen_ramp", "Linear, last level held flat + ramp"),
-        (FINAL, "Linear, trend + ramp (final)"),
+        (SECOND, "Linear, trend + ramp (second choice)"),
+        ("trend_lanes", "  + lanes only"),
+        ("trend_jumps", "  + jumps only"),
+        (FINAL, "  + lanes and jumps (final)"),
         ("hybrid_linear_hgb", "Final model + boosting on residuals"),
         ("hgb_day_ramp", "HistGradientBoosting, day + ramp"),
         ("catboost_day_ramp", "CatBoost, day + ramp"),
@@ -349,24 +372,24 @@ def build():
     rows += [[label, usd(get("random_kfold", m)), usd(get("forward_dev", m)),
               usd(get("forward_dev", m, part="raw")), usd(get("final_holdout", m)),
               pct(get("final_holdout", m, "bias_pct"))] for m, label in names]
-    para("Table 3. MAE by model. Every Sep–Oct figure except the first choice’s is post-hoc.",
+    para("Table 3. MAE by model. Only the first choice was fixed before Sep–Oct was scored; other Sep–Oct figures are post-hoc.",
          "Caption", keep=True)
     table(rows, [2.6, 0.95, 0.85, 0.85, 0.9, 0.85], numeric_from=1,
           bold_row=1 + [m for m, _ in names].index(FINAL))
-    gain = 100 * (1 - get("forward_dev", "hybrid_linear_hgb") / get("forward_dev", FINAL))
     p = para(
         f"**Ramp length.** I set it on the development folds. MAE is {usd(scan[14])} at 14 days, "
         f"{usd(scan[21])} at 21, {usd(scan[28])} at 28, {usd(scan[35])} at 35 and {usd(scan[42])} at "
         f"42, so the exact length matters little near four weeks.")
     p.paragraph_format.space_before = Pt(8)
     para(
-        f"**Why not boosting.** CatBoost has the lowest random-split MAE in the table "
-        f"({usd(get('random_kfold', 'catboost_day_ramp'))} against "
-        f"{usd(get('random_kfold', FINAL))}) but loses out of time "
-        f"({usd(get('forward_dev', 'catboost_day_ramp'))} against {usd(get('forward_dev', FINAL))}). "
-        f"Trees cannot extend a trend past the last training day. I ran both boosting models with "
-        f"fixed settings, so tuning might narrow the gap. Boosting the linear model’s residuals was "
-        f"about {gain:.0f}% better. I treated that as a tie and kept the simpler model.")
+        f"**Why not boosting.** CatBoost was close on a random split "
+        f"({usd(get('random_kfold', 'catboost_day_ramp'))} against {usd(get('random_kfold', FINAL))}) but "
+        f"much worse on future months ({usd(get('forward_dev', 'catboost_day_ramp'))} against "
+        f"{usd(get('forward_dev', FINAL))}). Giving it the jump term as well only brings it to "
+        f"{usd(get('forward_dev', 'catboost_day_ramp_jump'))}. Most of the gap is error in the daily price "
+        f"level: with each day’s median error removed, the two are {usd(level('catboost_day_ramp'))} and "
+        f"{usd(level(FINAL))}. I used fixed settings, so tuning might narrow the gap. Boosting the final "
+        f"model’s residuals did not help ({usd(get('forward_dev', 'hybrid_linear_hgb'))}).")
 
     heading("4. December prediction chart")
     figure("scorer_results/candidate_december.png",
@@ -374,7 +397,7 @@ def build():
            "Line chart of the daily predicted rate for a fixed Lexington to Fort Wayne load in "
            "December 2025, with a weekly wave and a rising level.")
     para(
-        f"Only the date changes, so everything in this line comes from three terms. The prediction goes "
+        f"Only the date changes, so everything in this line comes from three terms; the jump term is constant in December. The prediction goes "
         f"from {usd(dec['first'])} on December 1 to {usd(dec['last'])} on December 31 "
         f"({pct(dec['rise'])}). The vertical axis does not start at zero, so the moves look larger than "
         f"they are.", keep=True)
@@ -387,7 +410,7 @@ def build():
          f"for Dry Van. The fitted rise is larger for Reefer ({dec['ramp']['Reefer']:.1f}%) and Flatbed "
          f"({dec['ramp']['Flatbed']:.1f}%), which is why the average in Table 1 is higher. This assumes December behaves like March, June and September (Figure 3).", "List Bullet")
     para(f"**Trend:** about {dec['trend']:.1f}% over the month.", "List Bullet")
-    para("The high point on December 25 is the weekly wave, not a holiday effect.")
+    para("The local peak on December 25 is the weekly wave, not a holiday effect.")
 
     figure("reports/figures/fig_market_season.png",
            "Figure 3. Daily rate per mile and market_index. The quarter-end rises are in the rates but "
@@ -397,12 +420,14 @@ def build():
 
     heading("5. Limitations")
     for text in [
-        "**No untouched score for the final model.** I chose it after seeing Sep–Oct, and my data "
-        "exploration had already covered January to October, including the quarter-end pattern. "
+        "**No untouched score for the final model.** I chose its terms after seeing all ten months, "
+        "and my first data exploration had already covered them, including the quarter-end pattern. "
         "The development scores are therefore somewhat optimistic too.",
-        f"**Expect the Nov–Dec level to be off by roughly 1–2%.** Tested one or two months ahead, the "
+        f"**The Nov–Dec level could still be off by about 1%.** Tested one or two months ahead, the "
         f"final model’s clean bias in a single month ranged from {pct(min(monthly), 2)} to "
-        f"{pct(max(monthly), 2)}.",
+        f"{pct(max(monthly), 2)}, but its terms were chosen after seeing those months.",
+        "**The jump effect rests on three jumps,** and dating a jump uses up to six later days of "
+        "market_index. In live use, a new jump would be recognised up to a week late.",
         "**Yearly seasonality cannot be identified** from ten months of one year. If rates normally "
         "move in November and December beyond what market_index shows, the model will miss it.",
         f"**The quarter-end rise rests on three examples** (March {100 * ramps['ramp_Mar']:.1f}%, June "
@@ -412,7 +437,7 @@ def build():
         "prediction period, and the training data has no November or December to learn them from.",
         "**The day’s market_index is assumed known at prediction time,** for the validation loads and "
         "the December chart. validation.csv supplies it, but a live forecast would have to predict it.",
-        "**Validation inputs are dirtier.** Missing and negative values are about twice as common "
+        "**Validation inputs are dirtier.** Missing and negative values are two to three times as common "
         "there, and loads with missing weight are predicted less accurately.",
     ]:
         para(text, "List Bullet")

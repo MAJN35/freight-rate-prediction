@@ -28,11 +28,12 @@ def predict_rate(model: RateModel, loads: pd.DataFrame, market=None) -> np.ndarr
 def main() -> None:
     train = pd.read_csv(ROOT / "data/train_test.csv")
     validation = pd.read_csv(ROOT / "data/validation.csv")
-    model = RateModel().fit(prepare(train), log_rpm(train))
+    market = daily_market(pd.concat([train, validation]))
+    model = RateModel().fit(prepare(train, market), log_rpm(train))
     print(f"Fitted on {model.kept_.sum():,} loads; dropped {(~model.kept_).sum()} corrupted labels")
 
     template = pd.read_csv(ROOT / "data/validation_predictions_template.csv")
-    rates = pd.Series(predict_rate(model, validation).to_numpy(), index=validation["load_id"])
+    rates = pd.Series(predict_rate(model, validation, market).to_numpy(), index=validation["load_id"])
     template["predicted_rate"] = template["load_id"].map(rates)
     template.to_csv(ROOT / "validation_predictions.csv", index=False, float_format="%.2f")
 
@@ -43,7 +44,7 @@ def main() -> None:
     cities = city_coordinates(train, validation)
     for end in ("pickup", "delivery"):
         loads[[f"{end}_lat", f"{end}_lon"]] = cities.loc[loads[end]].to_numpy()
-    chart["predicted_rate"] = predict_rate(model, loads, daily_market(validation)).map("{:.2f}".format)
+    chart["predicted_rate"] = predict_rate(model, loads, market).map("{:.2f}".format)
     chart.to_csv(chart_path, index=False)
 
 
